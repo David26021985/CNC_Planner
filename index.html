@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="de" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CNC Time – Planner</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'], mono: ['Fira Code', 'monospace'] },
+                    colors: {
+                        winDarkBg: '#09090b', winSidebar: '#121214', winCard: '#1c1c1e',
+                        winAccent: '#0078d4', fluentYellow: '#ffca28', fluentPurple: '#b388ff'
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body { background-color: #09090b; color: #f4f4f5; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #121214; }
+        ::-webkit-scrollbar-thumb { background: #2f2f33; border-radius: 4px; }
+        .drag-active-target { background-color: rgba(0, 120, 212, 0.2) !important; border: 2px dashed #0078d4 !important; border-radius: 6px; }
+        .dragging { opacity: 0.4; border: 1px dashed #0078d4; }
+    </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col selection:bg-winAccent selection:text-white">
+
+<header class="h-12 border-b border-zinc-800 bg-winSidebar px-4 flex items-center justify-between shrink-0 select-none">
+    <div class="flex items-center gap-3">
+        <div class="p-1.5 bg-gradient-to-br from-blue-600 to-indigo-700 rounded-lg shadow-lg">
+            <i data-lucide="cpu" class="w-4 h-4 text-white"></i>
+        </div>
+        <span class="font-semibold text-sm tracking-wide text-zinc-100">CNC Time <span class="text-zinc-500 font-normal">| Web-App</span></span>
+    </div>
+    
+    <div class="flex items-center gap-4 text-xs text-zinc-400">
+        <span class="flex items-center gap-1.5">
+            <span class="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"></span>
+            Lokale Browser-DB aktiv
+        </span>
+        <button onclick="saveProject()" class="bg-winAccent hover:bg-blue-600 text-white px-3.5 py-1.5 rounded-md font-medium flex items-center gap-1.5 transition-all">
+            <i data-lucide="save" class="w-3.5 h-3.5"></i> Projekt Speichern
+        </button>
+    </div>
+</header>
+
+<div class="flex-1 flex overflow-hidden">
+    <aside class="w-80 bg-winSidebar border-r border-zinc-800 flex flex-col overflow-hidden shrink-0 select-none">
+        <div id="treeViewContainer" class="flex-1 overflow-y-auto p-4 space-y-3"></div>
+        <div class="p-3 border-t border-zinc-800/80 bg-zinc-900/40 flex justify-around text-[11px] shrink-0">
+            <button onclick="createNewOp()" class="flex items-center gap-1 hover:text-white text-zinc-400 transition-colors"><i data-lucide="folder-plus" class="w-3.5 h-3.5 text-fluentYellow"></i> + OP</button>
+            <button onclick="createNewJob()" class="flex items-center gap-1 hover:text-white text-zinc-400 transition-colors"><i data-lucide="wrench" class="w-3.5 h-3.5 text-fluentPurple"></i> + Job (Wkz)</button>
+            <button onclick="createNewBearbeitung()" class="flex items-center gap-1 hover:text-white text-zinc-400 transition-colors"><i data-lucide="file-plus" class="w-3.5 h-3.5 text-emerald-400"></i> + Bearb.</button>
+        </div>
+    </aside>
+    <main class="flex-1 bg-winDarkBg overflow-y-auto p-6 flex flex-col gap-6">
+        <div id="detailPanel" class="max-w-4xl w-full mx-auto space-y-6"></div>
+    </main>
+</div>
+
+<script>
+    const DB_KEY = "cnc_planner_db_v1";
+
+    const MASCHINEN_STAMMDATEN = {
+        "Brother Speedio S700": { maxRpm: 16000, maxFeed: 10000, toolChangeTime: 1.8, rapidFeed: 50000, beladeZeit: 12, tischDrehzeit: 0 },
+        "Chiron DZ18": { maxRpm: 12000, maxFeed: 8000, toolChangeTime: 2.4, rapidFeed: 40000, beladeZeit: 0, tischDrehzeit: 3.2 },
+        "Mazak VCN-530": { maxRpm: 15000, maxFeed: 12000, toolChangeTime: 2.9, rapidFeed: 42000, beladeZeit: 18, tischDrehzeit: 0 }
+    };
+
+    const SCHNEIDSTOFF_STAMMDATEN = {
+        "VHM": { vc: 180, fz: 0.12 }, "PKD": { vc: 750, fz: 0.18 }, "CBN": { vc: 280, fz: 0.08 },
+        "Cermet": { vc: 220, fz: 0.10 }, "HSS": { vc: 35, fz: 0.05 }
+    };
+
+    let activeNodeId = "root"; 
+    let isOverviewMode = false; 
+    
+    // Fallback Dummy Data
+    let project = {
+        id: "root", artikelNummer: "12345", material: "1.2379 (Werkzeugstahl)", losgroesse: 50, bemerkungen: "",
+        screenshots: [], operations: [
+            {
+                id: "op10", opNummer: "OP10", maschine: "Brother Speedio S700", vorrichtung: "3-Backen-Futter", vorrichtungskosten: 350,
+                bemerkungen: "", screenshots: [], manualNebenzeiten: { active: false, value: 0 }, jobs: [
+                    {
+                        id: "job1_t01", tNummer: "T01", werkzeugbezeichnung: "Planfräser Ø50", schneidstoff: "VHM", durchmesser: 50, schneidenzahl: 5, werkzeugpreis: 145,
+                        bemerkungen: "", screenshots: [], bearbeitungen: [
+                            { id: "b1", name: "Planen Oberseite", laenge: 120, anzahl: 2, vorzug: 3.5, rueckzug: 2.0, bemerkungen: "", screenshots: [], isManual: { rpm: false, feed: false, time: false }, manualValues: { rpm: null, feed: null, time: null } }
+                        ]
+                    }
+                ]
+            }
+        ], documents: []
+    };
+
+    // --- DB Logik ---
+    function saveProject() {
+        localStorage.setItem(DB_KEY, JSON.stringify(project));
+        const n = document.createElement("div");
+        n.className = "fixed bottom-5 right-5 bg-zinc-900 border border-emerald-500/30 text-white px-5 py-3 rounded-lg text-xs z-50 shadow-lg flex items-center gap-2";
+        n.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span><span>Gespeichert in lokaler Datenbank</span>`;
+        document.body.appendChild(n); setTimeout(() => n.remove(), 2500);
+    }
+
+    function loadProject() {
+        const saved = localStorage.getItem(DB_KEY);
+        if(saved) {
+            try { project = JSON.parse(saved); } 
+            catch(e) { console.error("DB Fehler", e); }
+        }
+    }
+
+    // --- Berechnungslogik ---
+    function calculateAutoRpm(d, vc) { return (!d || !vc) ? 0 : Math.round((vc * 1000) / (Math.PI * d)); }
+    function calculateAutoFeed(rpm, fz, z) { return (!rpm || !fz || !z) ? 0 : Math.round(rpm * fz * z); }
+    function calculateAutoTime(laenge, vorlaufSec, ruecklaufSec, anzahl, feed) {
+        if (!feed || feed <= 0) return 0;
+        return ((laenge * anzahl) / feed) + (((vorlaufSec + ruecklaufSec) * anzahl) / 60);
+    }
+    function formatTime(minutes) {
+        if (isNaN(minutes) || minutes === 0) return "0:00 min";
+        const mins = Math.floor(minutes); const secs = Math.round((minutes - mins) * 60);
+        return `${mins}:${secs < 10 ? '0' : ''}${secs} min`;
+    }
+
+    function getResolvedParameters(bearbeitung, job, op) {
+        const d = job.durchmesser; const z = job.schneidenzahl; const st = job.schneidstoff;
+        const vc = SCHNEIDSTOFF_STAMMDATEN[st]?.vc || 0; const fz = SCHNEIDSTOFF_STAMMDATEN[st]?.fz || 0;
+
+        const autoRpm = calculateAutoRpm(d, vc);
+        const autoFeed = calculateAutoFeed(autoRpm, fz, z);
+        const autoTime = calculateAutoTime(bearbeitung.laenge, bearbeitung.vorzug, bearbeitung.rueckzug, bearbeitung.anzahl, autoFeed);
+
+        const resolvedRpm = bearbeitung.isManual.rpm ? parseFloat(bearbeitung.manualValues.rpm) : autoRpm;
+        const resolvedFeed = bearbeitung.isManual.feed ? parseFloat(bearbeitung.manualValues.feed) : autoFeed;
+        const resolvedTime = bearbeitung.isManual.time ? parseFloat(bearbeitung.manualValues.time) : 
+                              calculateAutoTime(bearbeitung.laenge, bearbeitung.vorzug, bearbeitung.rueckzug, bearbeitung.anzahl, resolvedFeed);
+        
+        return { autoRpm, autoFeed, autoTime, resolvedRpm, resolvedFeed, resolvedTime };
+    }
+
+    // --- UI Update Logik ---
+    function selectNode(id, doubleClicked) {
+        activeNodeId = id; isOverviewMode = doubleClicked;
+        renderTreeView(); renderDetailPanel();
+    }
+
+    function renderTreeView() {
+        const container = document.getElementById("treeViewContainer");
+        container.innerHTML = `<div onclick="selectNode('root', false)" class="flex items-center gap-2 p-2 cursor-pointer ${activeNodeId === 'root' ? 'bg-winAccent/20 border border-winAccent' : 'text-zinc-400'}"><i data-lucide="folder" class="w-4 h-4 text-fluentYellow"></i> <span class="text-sm font-medium">Artikel ${project.artikelNummer}</span></div>`;
+        
+        project.operations.forEach(op => {
+            const opEl = document.createElement("div"); opEl.className = "ml-3 mt-1";
+            opEl.innerHTML = `<div onclick="selectNode('${op.id}', false)" class="flex items-center gap-2 p-1.5 cursor-pointer ${activeNodeId === op.id ? 'bg-winAccent/15 border-l-4 border-winAccent text-white' : 'text-zinc-300'}"><i data-lucide="folder" class="w-3.5 h-3.5 text-fluentYellow"></i> <span class="text-xs font-medium">${op.opNummer}</span></div>`;
+            
+            op.jobs.forEach(job => {
+                const jobEl = document.createElement("div"); jobEl.className = "ml-4 border-l border-zinc-800 pl-2";
+                jobEl.innerHTML = `<div onclick="selectNode('${job.id}', false)" class="flex items-center gap-2 p-1 cursor-pointer ${activeNodeId === job.id ? 'bg-zinc-800 text-white' : 'text-zinc-400'}"><i data-lucide="wrench" class="w-3 h-3 text-fluentPurple"></i> <span class="text-[11px]">${job.tNummer}</span></div>`;
+                
+                job.bearbeitungen.forEach(b => {
+                    const ind = b.isManual.rpm || b.isManual.feed || b.isManual.time ? 'bg-amber-500' : 'bg-emerald-500';
+                    const bEl = document.createElement("div"); bEl.className = `flex items-center gap-2 pl-4 py-1 cursor-pointer text-[10px] ${activeNodeId === b.id ? 'text-winAccent bg-winAccent/5' : 'text-zinc-500'}`;
+                    bEl.onclick = () => selectNode(b.id, false);
+                    bEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${ind}"></span> <span>${b.name}</span>`;
+                    jobEl.appendChild(bEl);
+                });
+                opEl.appendChild(jobEl);
+            });
+            container.appendChild(opEl);
+        });
+        lucide.createIcons();
+    }
+
+    function renderDetailPanel() {
+        const t = document.getElementById("detailPanel");
+        if (activeNodeId === "root") return renderProjectForm(t);
+        
+        for (let op of project.operations) {
+            if (activeNodeId === op.id) return renderOpForm(t, op);
+            for (let job of op.jobs) {
+                if (activeNodeId === job.id) return renderJobForm(t, job, op);
+                for (let b of job.bearbeitungen) {
+                    if (activeNodeId === b.id) return renderBearbeitungForm(t, b, job, op);
+                }
+            }
+        }
+    }
+
+    function renderProjectForm(t) {
+        t.innerHTML = `<div class="bg-winCard border border-zinc-800 p-6 rounded-xl shadow-xl">
+            <h1 class="text-2xl font-bold mb-4">Projekt: ${project.artikelNummer}</h1>
+            <label class="text-xs text-zinc-400">Artikelnummer</label>
+            <input type="text" value="${project.artikelNummer}" oninput="project.artikelNummer=this.value; renderTreeView();" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-sm text-white mb-4">
+            <label class="text-xs text-zinc-400">Material</label>
+            <input type="text" value="${project.material}" oninput="project.material=this.value;" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-sm text-white">
+        </div>`;
+    }
+
+    function renderOpForm(t, op) {
+        t.innerHTML = `<div class="bg-winCard border border-zinc-800 p-6 rounded-xl shadow-xl">
+            <h1 class="text-2xl font-bold mb-4">${op.opNummer}</h1>
+            <label class="text-xs text-zinc-400">OP Nummer</label>
+            <input type="text" value="${op.opNummer}" oninput="op.opNummer=this.value; renderTreeView();" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-sm text-white mb-4">
+            <label class="text-xs text-zinc-400">Maschine</label>
+            <select onchange="op.maschine=this.value;" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-sm text-white">
+                ${Object.keys(MASCHINEN_STAMMDATEN).map(m => `<option ${op.maschine === m ? 'selected' : ''}>${m}</option>`).join('')}
+            </select>
+        </div>`;
+    }
+
+    function renderJobForm(t, job) {
+        t.innerHTML = `<div class="bg-winCard border border-zinc-800 p-6 rounded-xl shadow-xl">
+            <h1 class="text-2xl font-bold mb-4">Werkzeug: ${job.tNummer}</h1>
+            <div class="grid grid-cols-2 gap-4">
+                <div><label class="text-xs text-zinc-400">Durchmesser</label><input type="number" value="${job.durchmesser}" oninput="job.durchmesser=parseFloat(this.value);" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-white"></div>
+                <div><label class="text-xs text-zinc-400">Zähne</label><input type="number" value="${job.schneidenzahl}" oninput="job.schneidenzahl=parseInt(this.value);" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-white"></div>
+                <div class="col-span-2">
+                    <label class="text-xs text-zinc-400">Schneidstoff</label>
+                    <select onchange="job.schneidstoff=this.value;" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-white">
+                        ${Object.keys(SCHNEIDSTOFF_STAMMDATEN).map(s => `<option ${job.schneidstoff === s ? 'selected' : ''}>${s}</option>`).join('')}
+                    </select>
+                </div>
+            </div>
+        </div>`;
+    }
+
+    function renderBearbeitungForm(t, b, job, op) {
+        const p = getResolvedParameters(b, job, op);
+        t.innerHTML = `<div class="bg-winCard border border-zinc-800 p-6 rounded-xl shadow-xl">
+            <div class="flex justify-between items-center mb-6">
+                <h1 class="text-2xl font-bold">${b.name}</h1>
+                <button onclick="b.isManual={rpm:false,feed:false,time:false}; renderDetailPanel(); renderTreeView();" class="text-xs bg-zinc-800 px-3 py-1 rounded">Automatik Reset</button>
+            </div>
+            
+            <div class="grid grid-cols-2 gap-6">
+                <div class="space-y-3">
+                    <h3 class="text-sm border-b border-zinc-800 pb-2">Geometrie</h3>
+                    <label class="text-xs text-zinc-400 block">Länge L (mm)</label>
+                    <input type="number" value="${b.laenge}" oninput="b.laenge=parseFloat(this.value); renderDetailPanel();" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-white">
+                    <label class="text-xs text-zinc-400 block mt-2">Durchläufe</label>
+                    <input type="number" value="${b.anzahl}" oninput="b.anzahl=parseInt(this.value); renderDetailPanel();" class="w-full bg-zinc-900 border border-zinc-700 p-2 rounded text-white">
+                </div>
+                
+                <div class="space-y-3">
+                    <h3 class="text-sm border-b border-zinc-800 pb-2">Berechnung</h3>
+                    <div class="bg-zinc-900/50 p-2 rounded border border-zinc-800">
+                        <label class="text-[10px] text-zinc-400 flex items-center gap-2"><span class="w-2 h-2 rounded-full ${b.isManual.rpm?'bg-amber-500':'bg-emerald-500'}"></span> Drehzahl (Auto: ${p.autoRpm})</label>
+                        <input type="number" value="${p.resolvedRpm}" oninput="b.isManual.rpm=true; b.manualValues.rpm=this.value; renderDetailPanel(); renderTreeView();" class="w-full bg-zinc-950 border border-zinc-700 p-1.5 rounded text-white text-sm font-mono mt-1">
+                    </div>
+                    <div class="bg-zinc-900/50 p-2 rounded border border-zinc-800">
+                        <label class="text-[10px] text-zinc-400 flex items-center gap-2"><span class="w-2 h-2 rounded-full ${b.isManual.feed?'bg-amber-500':'bg-emerald-500'}"></span> Vorschub (Auto: ${p.autoFeed})</label>
+                        <input type="number" value="${p.resolvedFeed}" oninput="b.isManual.feed=true; b.manualValues.feed=this.value; renderDetailPanel(); renderTreeView();" class="w-full bg-zinc-950 border border-zinc-700 p-1.5 rounded text-white text-sm font-mono mt-1">
+                    </div>
+                    <div class="p-3 bg-zinc-950 border border-zinc-800 rounded mt-4 text-center">
+                        <span class="text-xs text-zinc-500 block">Berechnete Zeit</span>
+                        <span class="text-xl font-bold text-emerald-400 font-mono">${formatTime(p.resolvedTime)}</span>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+    }
+
+    // Helpers to create new elements
+    function createNewOp() { project.operations.push({ id: `op_${Date.now()}`, opNummer: "Neu OP", maschine: "Brother Speedio S700", jobs: [] }); renderTreeView(); }
+    function createNewJob() { if(project.operations[0]) project.operations[0].jobs.push({ id: `j_${Date.now()}`, tNummer: "T_Neu", werkzeugbezeichnung: "Neues Wkz", durchmesser: 10, schneidenzahl: 2, schneidstoff: "VHM", bearbeitungen: [] }); renderTreeView(); }
+    function createNewBearbeitung() { if(project.operations[0] && project.operations[0].jobs[0]) project.operations[0].jobs[0].bearbeitungen.push({ id: `b_${Date.now()}`, name: "Neue Bearbeitung", laenge: 50, anzahl: 1, vorzug: 1, rueckzug: 1, isManual:{rpm:false,feed:false,time:false}, manualValues:{} }); renderTreeView(); }
+
+    window.onload = function() {
+        loadProject();
+        renderTreeView();
+        selectNode("root", false);
+    };
+</script>
+</body>
+</html>
